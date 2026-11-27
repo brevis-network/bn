@@ -7,11 +7,15 @@ use rand::Rng;
 
 use super::Sqrt;
 
+#[cfg(any(target_os = "zkvm", test))]
+use super::fp::{hook_request, hook_value};
+#[cfg(any(target_os = "zkvm", test))]
+use alloc::vec::Vec;
+
 #[cfg(target_os = "zkvm")]
 use {
-    bytemuck::{cast, cast_mut, cast_ref},
-    core::convert::TryInto,
-    pico_patch_libs::io::{hint_slice, read_vec},
+    bytemuck::{cast_mut, cast_ref},
+    pico_patch_libs::io::{read_vec, write, FD_FP2_INV, FD_FP2_SQRT},
 };
 
 #[inline]
@@ -98,6 +102,7 @@ impl Fq2 {
         &self.c1
     }
 
+    #[cfg(not(target_os = "zkvm"))]
     fn cpu_add(self, other: Fq2) -> Fq2 {
         Fq2 {
             c0: self.c0.cpu_add(other.c0),
@@ -105,6 +110,7 @@ impl Fq2 {
         }
     }
 
+    #[cfg(not(target_os = "zkvm"))]
     fn cpu_mul(self, other: Fq2) -> Fq2 {
         // Devegili OhEig Scott Dahab
         //     Multiplication and Squaring on Pairing-Friendly Fields.pdf
@@ -122,6 +128,7 @@ impl Fq2 {
         }
     }
 
+    #[cfg(not(target_os = "zkvm"))]
     fn cpu_sub(self, other: Fq2) -> Fq2 {
         Fq2 {
             c0: self.c0.cpu_sub(other.c0),
@@ -129,6 +136,7 @@ impl Fq2 {
         }
     }
 
+    #[cfg(not(target_os = "zkvm"))]
     fn cpu_neg(self) -> Fq2 {
         Fq2 {
             c0: self.c0.cpu_neg(),
@@ -261,31 +269,12 @@ impl FieldElement for Fq2 {
 
         #[cfg(target_os = "zkvm")]
         {
+            // The host computes the inverse; the block only builds the request.
             pico_patch_libs::unconstrained! {
-                // The elements was previously checked to be non-zero
-                if let Some(inv) = self.cpu_inverse() {
-                    let bytes = cast::<Fq2, [u8; 64]>(inv);
-
-                    hint_slice(&bytes);
-                } else {
-                    unreachable!()
-                }
+                write(FD_FP2_INV, &self.inverse_hook_request());
             }
-            let byte_vec = read_vec();
-            let bytes: [u8; 64] = byte_vec.try_into().unwrap();
-            let inv0 = Fq::new(U256(cast::<[u8; 32], [u128; 2]>(
-                bytes[0..32].try_into().unwrap(),
-            )))
-            .unwrap();
-            let inv1 = Fq::new(U256(cast::<[u8; 32], [u128; 2]>(
-                bytes[32..].try_into().unwrap(),
-            )))
-            .unwrap();
-            let inv = Fq2::new(inv0, inv1);
 
-            assert!(inv * self == Fq2::one(), "Invalid hint for inverse");
-
-            Some(inv)
+            Some(self.inverse_from_hint(&read_vec()))
         }
 
         #[cfg(not(target_os = "zkvm"))]
@@ -387,7 +376,10 @@ lazy_static::lazy_static! {
         0xb85045b68181585d,
         0x30644e72e131a029
     ]);
+}
 
+#[cfg(not(target_os = "zkvm"))]
+lazy_static::lazy_static! {
     static ref FQ_MINUS3_DIV4: Fq =
         Fq::new(3.into()).expect("3 is a valid field element and static; qed").cpu_neg().cpu_mul(
         Fq::new(4.into()).expect("4 is a valid field element and static; qed").cpu_inverse()
@@ -404,6 +396,7 @@ impl Fq2 {
         Fq2::new(Fq::zero(), Fq::one())
     }
 
+    #[cfg(not(target_os = "zkvm"))]
     fn cpu_pow(&self, by: U256) -> Self {
         let mut res = Self::one();
 
@@ -416,6 +409,7 @@ impl Fq2 {
         res
     }
 
+    #[cfg(not(target_os = "zkvm"))]
     fn cpu_inverse(self) -> Option<Self> {
         // "High-Speed Software Implementation of the Optimal Ate Pairing
         // over Barreto–Naehrig Curves"; Algorithm 8
@@ -432,6 +426,7 @@ impl Fq2 {
         x
     }
 
+    #[cfg(not(target_os = "zkvm"))]
     fn cpu_sqrt(&self) -> Option<Self> {
         let a1 = self.cpu_pow((*FQ_MINUS3_DIV4).into());
         let a1a = a1.cpu_mul(*self);
@@ -450,6 +445,92 @@ impl Fq2 {
         }
     }
 
+    /// The request both `Fq2` hooks start with: `c0`, `c1`, then the modulus.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn inverse_hook_request(&self) -> Vec<u8> {
+        hook_request(&[self.c0.into(), self.c1.into(), Fq::modulus()])
+    }
+
+    /// A non-square, which the square-root hook needs: for an element with no root it answers
+    /// with a root of the element times this.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn sqrt_nqr() -> Fq2 {
+        Fq2::new(Fq::new(2_u64.into()).unwrap(), Fq::one())
+    }
+
+    /// The square-root hook's request: `c0`, `c1`, the modulus, then [`Self::sqrt_nqr`].
+    #[cfg(any(target_os = "zkvm", test))]
+    fn sqrt_hook_request(&self) -> Vec<u8> {
+        let nqr = Self::sqrt_nqr();
+
+        hook_request(&[
+            self.c0.into(),
+            self.c1.into(),
+            Fq::modulus(),
+            nqr.c0.into(),
+            nqr.c1.into(),
+        ])
+    }
+
+    /// The element an `Fq2` hook answers with: `c0 || c1`, each big-endian and canonical.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn from_hook_answer(answer: &[u8]) -> Self {
+        assert_eq!(answer.len(), 64, "an Fq2 hook answers with 64 bytes");
+
+        let coefficient = |bytes: &[u8]| {
+            Fq::new(hook_value(bytes)).expect("an Fq2 hook answers with canonical coefficients")
+        };
+
+        Fq2::new(coefficient(&answer[..32]), coefficient(&answer[32..]))
+    }
+
+    /// The inverse of this element, which is not zero, from the host's answer. The host is not
+    /// trusted with it.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn inverse_from_hint(self, answer: &[u8]) -> Self {
+        let inv = Self::from_hook_answer(answer);
+
+        assert!(inv * self == Fq2::one(), "Invalid hint for inverse");
+
+        inv
+    }
+
+    /// The result of `sqrt` for an element that is not zero, from the hook's answer: with a
+    /// status of 1, a root of the element, and with a status of 0, a root of the element times
+    /// [`Self::sqrt_nqr`], which shows that the element has none. The answer is the prover's to
+    /// choose: one that does not prove its claim panics, and so does a status that is neither 0
+    /// nor 1.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn sqrt_from_hint(&self, status: &[u8], answer: &[u8]) -> Option<Self> {
+        assert!(
+            status.len() == 1,
+            "the square-root hook answers with a status of one byte"
+        );
+        let root = Self::from_hook_answer(answer);
+
+        match status[0] {
+            1 => {
+                assert!(
+                    root * root == *self,
+                    "Invalid hint for sqrt: not a square root"
+                );
+
+                Some(root)
+            }
+            0 => {
+                // A root that shows a non-square is never zero.
+                assert!(!root.is_zero(), "Invalid hint for sqrt: zero shows nothing");
+                assert!(
+                    root * root == *self * Self::sqrt_nqr(),
+                    "Invalid hint for sqrt: no proof that the element is not a square"
+                );
+
+                None
+            }
+            _ => panic!("Invalid hint for sqrt: the status is neither 0 nor 1"),
+        }
+    }
+
     pub fn sqrt(&self) -> Option<Self> {
         #[cfg(target_os = "zkvm")]
         {
@@ -457,49 +538,16 @@ impl Fq2 {
                 return Some(Self::zero());
             }
 
-            let nqr = Fq2::new(Fq::new(2_u64.into()).unwrap(), Fq::one());
-
+            // The host computes the root; the block only builds the request.
             pico_patch_libs::unconstrained! {
-                let mut buf = [0u8; 65];
-
-                if let Some(root) = self.cpu_sqrt() {
-                    let bytes = cast::<Fq2, [u8; 64]>(root);
-                    buf[0..64].copy_from_slice(&bytes);
-                    buf[64] = 1;
-                } else {
-                    // hint to the vm the root of the square of the product of self and the known nqr.
-                    let has_root = self.cpu_mul(nqr);
-                    let root = has_root.cpu_sqrt().unwrap();
-
-                    let bytes = cast::<Fq2, [u8; 64]>(root);
-                    buf[0..64].copy_from_slice(&bytes);
-                    buf[64] = 0;
-                }
-
-                hint_slice(&buf);
+                write(FD_FP2_SQRT, &self.sqrt_hook_request());
             }
-            let byte_vec = read_vec();
-            let bytes: [u8; 65] = byte_vec.try_into().unwrap();
-            let root0 = Fq::new(U256(cast::<[u8; 32], [u128; 2]>(
-                bytes[0..32].try_into().unwrap(),
-            )))
-            .unwrap();
-            let root1 = Fq::new(U256(cast::<[u8; 32], [u128; 2]>(
-                bytes[32..64].try_into().unwrap(),
-            )))
-            .unwrap();
-            let root = Fq2::new(root0, root1);
 
-            match bytes[64] {
-                0 => {
-                    assert!(root * root == *self * nqr, "Invalid hint for sqrt");
-                    None
-                }
-                _ => {
-                    assert!(root * root == *self, "Invalid hint for sqrt");
-                    Some(root)
-                }
-            }
+            // The hook answers with a status, then a root.
+            let status = read_vec();
+            let root = read_vec();
+
+            self.sqrt_from_hint(&status, &root)
         }
 
         #[cfg(not(target_os = "zkvm"))]
@@ -574,4 +622,266 @@ fn test_fq2_nqr() {
             assert!(has_root.sqrt().is_some());
         }
     }
+}
+
+/// 3 + 5u, which is a square.
+#[cfg(test)]
+fn three_plus_five_u() -> Fq2 {
+    Fq2::new(Fq::from_str("3").unwrap(), Fq::from_str("5").unwrap())
+}
+
+/// An element as an `Fq2` hook answers with it.
+#[cfg(test)]
+fn hook_answer(x: Fq2) -> Vec<u8> {
+    hook_request(&[x.c0.into(), x.c1.into()])[4..].to_vec()
+}
+
+#[test]
+fn test_hook_requests() {
+    let request = three_plus_five_u().inverse_hook_request();
+
+    assert_eq!(request.len(), 4 + 3 * 32);
+    assert_eq!(request[..4], [0, 0, 0, 32]);
+    assert_eq!(request[4..35], [0; 31]);
+    assert_eq!(request[35], 3);
+    assert_eq!(request[36..67], [0; 31]);
+    assert_eq!(request[67], 5);
+    assert_eq!(hook_value(&request[68..]), Fq::modulus());
+
+    // The same, then 2 + u.
+    let sqrt_request = three_plus_five_u().sqrt_hook_request();
+
+    assert_eq!(sqrt_request.len(), 4 + 5 * 32);
+    assert_eq!(sqrt_request[..100], request);
+    assert_eq!(sqrt_request[100..131], [0; 31]);
+    assert_eq!(sqrt_request[131], 2);
+    assert_eq!(sqrt_request[132..163], [0; 31]);
+    assert_eq!(sqrt_request[163], 1);
+}
+
+#[test]
+fn test_from_hook_answer() {
+    let mut answer = [0u8; 64];
+    answer[31] = 3;
+    answer[63] = 5;
+
+    assert_eq!(Fq2::from_hook_answer(&answer), three_plus_five_u());
+    assert_eq!(hook_answer(three_plus_five_u()), answer);
+}
+
+#[test]
+#[should_panic(expected = "an Fq2 hook answers with 64 bytes")]
+fn test_from_short_hook_answer() {
+    Fq2::from_hook_answer(&[0; 63]);
+}
+
+#[test]
+#[should_panic(expected = "an Fq2 hook answers with 64 bytes")]
+fn test_from_long_hook_answer() {
+    Fq2::from_hook_answer(&[0; 65]);
+}
+
+#[test]
+#[should_panic(expected = "an Fq2 hook answers with canonical coefficients")]
+fn test_from_non_canonical_hook_answer() {
+    // c0 = q
+    let answer = hook_request(&[Fq::modulus(), 5u64.into()]);
+
+    Fq2::from_hook_answer(&answer[4..]);
+}
+
+#[test]
+fn test_inverse_from_hint() {
+    for a in [Fq2::one(), Fq2::i(), three_plus_five_u()] {
+        let inv = a.inverse().unwrap();
+
+        assert_eq!(a.inverse_from_hint(&hook_answer(inv)), inv);
+    }
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint for inverse")]
+fn test_inverse_from_wrong_hint() {
+    let a = three_plus_five_u();
+
+    a.inverse_from_hint(&hook_answer(a));
+}
+
+// `a * b = 1 + u` agrees with one in `c0` only, and `a * b = 2` in `c1` only.
+
+#[test]
+#[should_panic(expected = "Invalid hint for inverse")]
+fn test_inverse_from_hint_that_is_right_in_c0_only() {
+    let a = three_plus_five_u();
+    let b = a.inverse().unwrap() * (Fq2::one() + Fq2::i());
+
+    a.inverse_from_hint(&hook_answer(b));
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint for inverse")]
+fn test_inverse_from_hint_that_is_right_in_c1_only() {
+    let a = three_plus_five_u();
+    let b = a.inverse().unwrap() * (Fq2::one() + Fq2::one());
+
+    a.inverse_from_hint(&hook_answer(b));
+}
+
+/// The host's hook is tested to give these roots, in `pico-vm`'s `hook::tests`. They are the
+/// roots this crate computes in software, so `sqrt` returns the same value on either path.
+#[test]
+fn test_sqrt_gives_the_roots_the_hook_gives() {
+    let x = three_plus_five_u();
+
+    assert_eq!((x * x).sqrt().unwrap(), -x);
+    assert_eq!(Fq2::one().neg().sqrt().unwrap(), Fq2::i());
+}
+
+#[test]
+fn test_sqrt_from_hint() {
+    let x = three_plus_five_u();
+    let square = x * x;
+
+    assert_eq!(square.sqrt_from_hint(&[1], &hook_answer(x)), Some(x));
+    assert_eq!(square.sqrt_from_hint(&[1], &hook_answer(-x)), Some(-x));
+
+    // 2 + u is not a square, and 2 + u is a root of its own square.
+    let nqr = Fq2::sqrt_nqr();
+
+    assert_eq!(nqr.sqrt(), None);
+    assert_eq!(nqr.sqrt_from_hint(&[0], &hook_answer(nqr)), None);
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint for sqrt: not a square root")]
+fn test_sqrt_from_wrong_hint() {
+    let x = three_plus_five_u();
+
+    (x * x).sqrt_from_hint(&[1], &hook_answer(Fq2::one()));
+}
+
+#[cfg(test)]
+fn small(c0: i64, c1: i64) -> Fq2 {
+    let fq = |x: i64| {
+        let abs = Fq::new(x.unsigned_abs().into()).unwrap();
+        if x < 0 {
+            -abs
+        } else {
+            abs
+        }
+    };
+
+    Fq2::new(fq(c0), fq(c1))
+}
+
+// (3 + 5u)^2 = -16 + 30u. (4u)^2 = -16 agrees with it in `c0` only, and (5 + 3u)^2 = 16 + 30u in
+// `c1` only.
+
+#[test]
+#[should_panic(expected = "Invalid hint for sqrt: not a square root")]
+fn test_sqrt_from_hint_whose_square_is_right_in_c0_only() {
+    let x = three_plus_five_u();
+    assert_eq!(x * x, small(-16, 30));
+    assert_eq!(small(0, 4) * small(0, 4), small(-16, 0));
+
+    (x * x).sqrt_from_hint(&[1], &hook_answer(small(0, 4)));
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint for sqrt: not a square root")]
+fn test_sqrt_from_hint_whose_square_is_right_in_c1_only() {
+    let x = three_plus_five_u();
+    assert_eq!(small(5, 3) * small(5, 3), small(16, 30));
+
+    (x * x).sqrt_from_hint(&[1], &hook_answer(small(5, 3)));
+}
+
+// The same for the proof that 2 + u is not a square, which is a root of (2 + u)^2 = 3 + 4u:
+// (2 - u)^2 = 3 - 4u, and (1 + 2u)^2 = -3 + 4u.
+
+#[test]
+#[should_panic(expected = "no proof that the element is not a square")]
+fn test_sqrt_from_proof_of_a_non_square_that_is_right_in_c0_only() {
+    let nqr = Fq2::sqrt_nqr();
+    assert_eq!(nqr * nqr, small(3, 4));
+    assert_eq!(small(2, -1) * small(2, -1), small(3, -4));
+
+    nqr.sqrt_from_hint(&[0], &hook_answer(small(2, -1)));
+}
+
+#[test]
+#[should_panic(expected = "no proof that the element is not a square")]
+fn test_sqrt_from_proof_of_a_non_square_that_is_right_in_c1_only() {
+    let nqr = Fq2::sqrt_nqr();
+    assert_eq!(small(1, 2) * small(1, 2), small(-3, 4));
+
+    nqr.sqrt_from_hint(&[0], &hook_answer(small(1, 2)));
+}
+
+/// 2 + u is a root of its own square, not of itself.
+#[test]
+#[should_panic(expected = "Invalid hint for sqrt: not a square root")]
+fn test_sqrt_from_hint_that_calls_a_non_square_a_square() {
+    let nqr = Fq2::sqrt_nqr();
+
+    nqr.sqrt_from_hint(&[1], &hook_answer(nqr));
+}
+
+#[test]
+#[should_panic(expected = "no proof that the element is not a square")]
+fn test_sqrt_from_hint_that_calls_a_square_a_non_square() {
+    let x = three_plus_five_u();
+
+    (x * x).sqrt_from_hint(&[0], &hook_answer(x));
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint for sqrt: zero shows nothing")]
+fn test_sqrt_from_zero_hint_that_calls_a_square_a_non_square() {
+    let x = three_plus_five_u();
+
+    (x * x).sqrt_from_hint(&[0], &hook_answer(Fq2::zero()));
+}
+
+/// Zero is a root of zero times anything.
+#[test]
+#[should_panic(expected = "Invalid hint for sqrt: zero shows nothing")]
+fn test_sqrt_from_hint_that_calls_zero_a_non_square() {
+    Fq2::zero().sqrt_from_hint(&[0], &hook_answer(Fq2::zero()));
+}
+
+// A true root with a status that is not one byte.
+
+#[test]
+#[should_panic(expected = "the square-root hook answers with a status of one byte")]
+fn test_sqrt_from_hint_without_status() {
+    let x = three_plus_five_u();
+
+    (x * x).sqrt_from_hint(&[], &hook_answer(x));
+}
+
+#[test]
+#[should_panic(expected = "the square-root hook answers with a status of one byte")]
+fn test_sqrt_from_hint_with_two_status_bytes() {
+    let x = three_plus_five_u();
+
+    (x * x).sqrt_from_hint(&[1, 1], &hook_answer(x));
+}
+
+// A true root with a status that is neither 0 nor 1.
+
+#[test]
+#[should_panic(expected = "Invalid hint for sqrt: the status is neither 0 nor 1")]
+fn test_sqrt_from_hint_with_status_2() {
+    let x = three_plus_five_u();
+
+    (x * x).sqrt_from_hint(&[2], &hook_answer(x));
+}
+
+#[test]
+#[should_panic(expected = "Invalid hint for sqrt: the status is neither 0 nor 1")]
+fn test_sqrt_from_hint_with_status_255() {
+    let x = three_plus_five_u();
+
+    (x * x).sqrt_from_hint(&[255], &hook_answer(x));
 }

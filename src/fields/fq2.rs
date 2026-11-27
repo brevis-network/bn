@@ -322,33 +322,31 @@ impl Div for Fq2 {
 impl Sub for Fq2 {
     type Output = Fq2;
 
-    fn sub(self, other: Fq2) -> Fq2 {
-        Fq2 {
-            c0: self.c0 - other.c0,
-            c1: self.c1 - other.c1,
-        }
+    /// Through `sub_inp`, which in the zkVM is one precompile call for both coefficients.
+    fn sub(mut self, other: Fq2) -> Fq2 {
+        self.sub_inp(&other);
+        self
     }
 }
 
 impl Add for Fq2 {
     type Output = Fq2;
 
-    fn add(self, other: Fq2) -> Fq2 {
-        Fq2 {
-            c0: self.c0 + other.c0,
-            c1: self.c1 + other.c1,
-        }
+    /// Through `add_inp`, which in the zkVM is one precompile call for both coefficients.
+    fn add(mut self, other: Fq2) -> Fq2 {
+        self.add_inp(&other);
+        self
     }
 }
 
 impl Neg for Fq2 {
     type Output = Fq2;
 
+    /// As `0 - self`, which in the zkVM is one precompile call for both coefficients.
     fn neg(self) -> Fq2 {
-        Fq2 {
-            c0: -self.c0,
-            c1: -self.c1,
-        }
+        let mut negated = Fq2::zero();
+        negated.sub_inp(&self);
+        negated
     }
 }
 
@@ -884,4 +882,27 @@ fn test_sqrt_from_hint_with_status_255() {
     let x = three_plus_five_u();
 
     (x * x).sqrt_from_hint(&[255], &hook_answer(x));
+}
+
+#[test]
+fn test_operators_work_per_coefficient() {
+    let fq = |s| Fq::from_str(s).unwrap();
+    // Small coefficients, and the largest, for sums that wrap around the modulus.
+    let largest = -Fq::one();
+    let elements = [
+        Fq2::zero(),
+        Fq2::one(),
+        Fq2::new(fq("3"), fq("5")),
+        Fq2::new(largest, fq("2")),
+        Fq2::new(fq("7"), largest),
+        Fq2::new(largest, largest),
+    ];
+
+    for a in elements {
+        for b in elements {
+            assert_eq!(a + b, Fq2::new(a.c0 + b.c0, a.c1 + b.c1));
+            assert_eq!(a - b, Fq2::new(a.c0 - b.c0, a.c1 - b.c1));
+        }
+        assert_eq!(-a, Fq2::new(-a.c0, -a.c1));
+    }
 }

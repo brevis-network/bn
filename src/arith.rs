@@ -312,6 +312,7 @@ impl U256 {
         sub_noborrow(&mut self.0, &other.0);
     }
 
+    #[cfg(not(target_os = "zkvm"))]
     pub(crate) fn cpu_mul(&mut self, other: &U256, modulo: &U256) {
         let mut res = [0u128; 4];
 

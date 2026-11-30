@@ -25,6 +25,10 @@ const ATE_LOOP_COUNT_NAF: [u8; 64] = [
     0, 3, 0, 0, 0, 0, 3, 0, 1, 0, 0, 0, 3, 0, 3, 0, 0, 1, 0, 0, 0, 3, 0, 0, 3, 0, 1, 0, 1, 0, 0, 0,
 ];
 
+/// The parameter `x` of the curve: the field's modulus, the group's order and the trace are
+/// polynomials in it.
+const BN_X: u64 = 4965661367192848881;
+
 pub trait GroupElement:
     Sized
     + Copy
@@ -50,8 +54,10 @@ pub trait GroupParams: Sized + fmt::Debug {
     fn name() -> &'static str;
     fn one() -> G<Self>;
     fn coeff_b() -> Self::Base;
-    fn check_order() -> bool {
-        false
+    /// Whether a point of the curve is in the group. Every point is, unless the curve has more
+    /// points than the group.
+    fn is_in_subgroup(_p: &G<Self>) -> bool {
+        true
     }
     #[inline(always)]
     fn add_b(elem: Self::Base) -> Self::Base {
@@ -127,16 +133,14 @@ impl<P: GroupParams> AffineG<P> {
         let lhs = y.squared();
         let rhs = (x.squared() * x) + P::coeff_b();
         if lhs == rhs {
-            if P::check_order() {
-                let p: G<P> = G {
-                    x,
-                    y,
-                    z: P::Base::one(),
-                };
+            let p: G<P> = G {
+                x,
+                y,
+                z: P::Base::one(),
+            };
 
-                if (p * (-Fr::one())) + p != G::zero() {
-                    return Err(Error::NotInSubgroup);
-                }
+            if !P::is_in_subgroup(&p) {
+                return Err(Error::NotInSubgroup);
             }
 
             Ok(AffineG { x, y })
@@ -617,8 +621,30 @@ impl GroupParams for G2Params {
         )
     }
 
-    fn check_order() -> bool {
-        true
+    /// The curve has `h * r` points over `Fq2`; the group is the points `r` kills. With `psi`
+    /// the endomorphism of `G2::psi` and `x` the parameter of the curve, a point `P` of the
+    /// curve is in the group exactly when
+    ///
+    /// ```text
+    /// [x + 1]P + psi([x]P) + psi^2([x]P) = psi^3([2x]P)
+    /// ```
+    ///
+    /// That is one multiplication by the 63 bits of `x`, where `[r]P = O` is one by 254. The
+    /// test and its proof are Example 1 and Theorem 1 of Dai, Lin, Zhao, Zhou, eprint 2022/348:
+    /// `psi^2 - [t] psi + [q] = 0` for the trace `t` and the field's modulus `q`, so the two
+    /// sides differ by `([a] + [b] psi)(P)` for integers `a` and `b`, and that endomorphism
+    /// composed with its dual is the multiplication by `n = a^2 + a b t + b^2 q`. A point that
+    /// passes is therefore killed by `n`, and as a point of the curve by `h * r`, and
+    /// `gcd(n, h * r) = r`. The other way, `psi` multiplies a point of the group by `q`, and
+    /// `(x + 1) + x q + x q^2 - 2 x q^3` is a multiple of `r`. The tests compute the integers.
+    fn is_in_subgroup(p: &G<Self>) -> bool {
+        let xp = p.mul_by_x();
+        let psi_xp = xp.psi();
+        let psi2_xp = psi_xp.psi();
+        // psi is additive: psi^3([2x]P) is the double of psi^3([x]P).
+        let psi3_2xp = psi2_xp.psi().double();
+
+        xp + *p + psi_xp + psi2_xp == psi3_2xp
     }
 }
 
@@ -626,6 +652,8 @@ pub type G2 = G<G2Params>;
 
 pub type AffineG2 = AffineG<G2Params>;
 
+#[cfg(test)]
+mod subgroup_tests;
 #[cfg(test)]
 mod tests;
 
@@ -890,6 +918,32 @@ fn test_miller_loop() {
         ),
     );
     assert_eq!(gt, expected);
+}
+
+impl G<G2Params> {
+    /// `[x]P` for the parameter `x` of the curve.
+    fn mul_by_x(&self) -> Self {
+        let mut acc = *self;
+        for i in (0..BN_X.ilog2()).rev() {
+            acc = acc.double();
+            if (BN_X >> i) & 1 == 1 {
+                acc = acc + *self;
+            }
+        }
+
+        acc
+    }
+
+    /// The endomorphism `psi`: over to the curve the pairing is defined on, the `q`-power
+    /// Frobenius there, and back. It is `AffineG::mul_by_q` on Jacobian coordinates: the
+    /// Frobenius of `X / Z^2` is the Frobenius of `X` over that of `Z`, squared.
+    fn psi(&self) -> Self {
+        G {
+            x: twist_mul_by_q_x() * self.x.frobenius_map(1),
+            y: twist_mul_by_q_y() * self.y.frobenius_map(1),
+            z: self.z.frobenius_map(1),
+        }
+    }
 }
 
 impl AffineG<G2Params> {

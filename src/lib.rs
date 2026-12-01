@@ -843,6 +843,18 @@ pub fn pairing_batch(pairs: &[(G1, G2)]) -> Gt {
     Gt(groups::pairing_batch(&ps, &qs))
 }
 
+/// Whether the product of the pairings of the pairs is 1: `pairing_batch(pairs) == Gt::one()`,
+/// for a caller that does not need the value.
+pub fn pairing_check(pairs: &[(G1, G2)]) -> bool {
+    let mut ps: Vec<groups::G1> = Vec::new();
+    let mut qs: Vec<groups::G2> = Vec::new();
+    for (p, q) in pairs {
+        ps.push(p.0);
+        qs.push(q.0);
+    }
+    groups::pairing_check(&ps, &qs)
+}
+
 pub fn miller_loop_batch(pairs: &[(G2, G1)]) -> Result<Gt, CurveError> {
     let mut ps: Vec<groups::G2Precomp> = Vec::new();
     let mut qs: Vec<groups::AffineG<groups::G1Params>> = Vec::new();

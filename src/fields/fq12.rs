@@ -1,7 +1,21 @@
 use crate::arith::U256;
 use crate::fields::{const_fq, FieldElement, Fq, Fq2, Fq6};
+#[cfg(any(target_os = "zkvm", test))]
+use core::convert::TryInto;
 use core::ops::{Add, Div, Mul, Neg, Sub};
 use rand::Rng;
+
+#[cfg(target_os = "zkvm")]
+use pico_patch_libs::{
+    io::{read_vec, write, FD_BN254_FINAL_EXP},
+    unconstrained,
+};
+
+/// The bytes of a coefficient in `Fq`, and of an element: twelve of them.
+#[cfg(any(target_os = "zkvm", test))]
+const FQ_BYTES: usize = 32;
+#[cfg(any(target_os = "zkvm", test))]
+const FQ12_BYTES: usize = 12 * FQ_BYTES;
 
 fn frobenius_coeffs_c1(power: usize) -> Fq2 {
     match power % 12 {
@@ -45,6 +59,54 @@ fn frobenius_coeffs_c1(power: usize) -> Fq2 {
         ),
         _ => unimplemented!(),
     }
+}
+
+/// A 27th root of unity `w` to the power `i`, for `i` up to 2. `w` is a multiple of `v` and its
+/// square a multiple of `v^2`, so each is one coefficient in `Fq2`.
+#[cfg(any(target_os = "zkvm", test))]
+pub(crate) fn root_of_unity_27(i: u8) -> Fq12 {
+    let coefficient = |c0: [u64; 4], c1: [u64; 4]| Fq2::new(const_fq(c0), const_fq(c1));
+    let c0 = match i {
+        0 => return Fq12::one(),
+        1 => Fq6::new(
+            Fq2::zero(),
+            coefficient(
+                [
+                    0xbf9094793132b563,
+                    0x992478d2aeef5cde,
+                    0x862867ef12a24eb7,
+                    0x14f790bbd583653f,
+                ],
+                [
+                    0x4c0093fe44aacc65,
+                    0x44c8873b8927d16d,
+                    0x4f84e31d49aece1f,
+                    0x0a063e5502b196f6,
+                ],
+            ),
+            Fq2::zero(),
+        ),
+        2 => Fq6::new(
+            Fq2::zero(),
+            Fq2::zero(),
+            coefficient(
+                [
+                    0xb5e6b6dfd4321dca,
+                    0x3f3cb8c1dd39b80b,
+                    0xc1eb3bbd9c1e9b42,
+                    0x2c2ccde2939a2395,
+                ],
+                [
+                    0x96717708b26d629e,
+                    0x9a3e9479e94ee8aa,
+                    0xa7a491142fe71614,
+                    0x02ddc55f797fde92,
+                ],
+            ),
+        ),
+        _ => unimplemented!(),
+    };
+    Fq12::new(c0, Fq6::zero())
 }
 
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
@@ -106,6 +168,125 @@ impl Fq12 {
     pub fn final_exponentiation(&self) -> Option<Fq12> {
         self.final_exponentiation_first_chunk()
             .map(|a| a.final_exponentiation_last_chunk())
+    }
+
+    /// Whether the final exponentiation of `self`, the output of a Miller loop, is 1.
+    ///
+    /// In the zkVM the host is asked for a witness of that first. The witness is the prover's to
+    /// choose: one that fails its check panics, and one that holds settles the question. When
+    /// the host has none, the final exponentiation is computed, as outside the zkVM.
+    pub fn final_exponentiation_is_one(&self) -> bool {
+        #[cfg(target_os = "zkvm")]
+        {
+            let request = self.to_bytes();
+            unconstrained! {
+                write(FD_BN254_FINAL_EXP, &request);
+            }
+            let witness = Self::residue_witness_in(&read_vec())
+                .expect("the host's answer about the final exponentiation is malformed");
+            if let Some((c, i)) = witness {
+                assert!(
+                    self.has_residue_witness(&c, i),
+                    "the host's witness of the final exponentiation fails its check"
+                );
+                return true;
+            }
+        }
+        self.final_exponentiation()
+            .expect("miller loop cannot produce zero")
+            == Fq12::one()
+    }
+
+    /// The twelve coefficients in `Fq`, big-endian in 32 bytes each: those of `c0` before those
+    /// of `c1`, and in each the three coefficients in `Fq2` in order, real part first.
+    #[cfg(any(target_os = "zkvm", test))]
+    pub(crate) fn to_bytes(self) -> [u8; FQ12_BYTES] {
+        let mut bytes = [0; FQ12_BYTES];
+        let coefficients = [
+            self.c0.c0, self.c0.c1, self.c0.c2, self.c1.c0, self.c1.c1, self.c1.c2,
+        ];
+        let pairs = bytes.chunks_exact_mut(2 * FQ_BYTES);
+        for (pair, coefficient) in pairs.zip(coefficients.iter()) {
+            let (real, imaginary) = pair.split_at_mut(FQ_BYTES);
+            U256::from(*coefficient.real()).to_big_endian(real).unwrap();
+            U256::from(*coefficient.imaginary())
+                .to_big_endian(imaginary)
+                .unwrap();
+        }
+        bytes
+    }
+
+    /// The element these bytes hold, in the layout of [`Self::to_bytes`], if every coefficient
+    /// is below the modulus.
+    #[cfg(any(target_os = "zkvm", test))]
+    pub(crate) fn from_bytes(bytes: &[u8; FQ12_BYTES]) -> Option<Self> {
+        let mut coefficients = [Fq::zero(); 12];
+        for (coefficient, chunk) in coefficients.iter_mut().zip(bytes.chunks_exact(FQ_BYTES)) {
+            *coefficient = Fq::new(U256::from_slice(chunk).ok()?)?;
+        }
+        let c = |i: usize| Fq2::new(coefficients[2 * i], coefficients[2 * i + 1]);
+        Some(Fq12::new(
+            Fq6::new(c(0), c(1), c(2)),
+            Fq6::new(c(3), c(4), c(5)),
+        ))
+    }
+
+    /// The host's answer about a final exponentiation: `Ok(None)` for the one byte 0, which says
+    /// it has no witness; `Ok(Some((c, i)))` for the byte 1, then `i`, at most 2, then `c`; and
+    /// `Err` for anything else.
+    #[cfg(any(target_os = "zkvm", test))]
+    pub(crate) fn residue_witness_in(answer: &[u8]) -> Result<Option<(Fq12, u8)>, ()> {
+        match answer {
+            [0] => Ok(None),
+            [1, i @ 0..=2, c @ ..] => {
+                let c = c.try_into().ok().and_then(Self::from_bytes).ok_or(())?;
+                Ok(Some((c, *i)))
+            }
+            _ => Err(()),
+        }
+    }
+
+    /// `self^(6x + 2)`, for the parameter `x` of the curve.
+    #[cfg(any(target_os = "zkvm", test))]
+    pub(crate) fn pow_six_x_plus_two(&self) -> Fq12 {
+        // 6x + 2 = 2^64 + LOW.
+        const LOW: u64 = 0x9d797039be763ba8;
+
+        let mut res = *self;
+        for i in (0..u64::BITS).rev() {
+            res = res.squared();
+            if (LOW >> i) & 1 == 1 {
+                res = res * *self;
+            }
+        }
+        res
+    }
+
+    /// Whether `c` and `i` witness that the final exponentiation of `self` is 1:
+    ///
+    /// ```text
+    /// c != 0,  i <= 2,  self * w^i = c^lambda
+    /// ```
+    ///
+    /// for `lambda = 6x + 2 + q - q^2 + q^3` and `w` a 27th root of unity.
+    ///
+    /// The final exponentiation raises to `h = (q^12 - 1) / r`. `lambda` is a multiple of `r`, so
+    /// `c^lambda` raised to `h` is `c` raised to a multiple of `q^12 - 1`, which is 1 unless `c`
+    /// is 0; and 27 divides `h`, so `w^h = 1`. Hence `self^h = 1`. The other way, whenever
+    /// `self^h = 1` such a `c` and `i` exist. The tests compute the integers.
+    #[cfg(any(target_os = "zkvm", test))]
+    pub(crate) fn has_residue_witness(&self, c: &Fq12, i: u8) -> bool {
+        if c.is_zero() || i > 2 {
+            return false;
+        }
+        // The power of `q^2`, which `lambda` subtracts, goes to the other side.
+        let scaled = if i == 0 {
+            *self
+        } else {
+            *self * root_of_unity_27(i)
+        };
+        scaled * c.frobenius_map(2)
+            == c.pow_six_x_plus_two() * c.frobenius_map(1) * c.frobenius_map(3)
     }
 
     pub fn frobenius_map(&self, power: usize) -> Self {

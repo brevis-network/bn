@@ -34,7 +34,7 @@ num-bigint = { version = "0.4.6", default-features = false }
 # This crate follows pico's dev branch at a pinned commit. To pick up a change in pico-patch-libs,
 # move this rev; pico then moves its pin of this crate. docs/patched-crates.md in pico has the
 # steps and the checks.
-pico-patch-libs = { git = "https://github.com/brevis-network/pico", rev = "a56d10852397deeac2d1cb2d8a93448c3e351d8d" }
+pico-patch-libs = { git = "https://github.com/brevis-network/pico", rev = "c6c2f2dc38d157efab6e4a5c7971b642654c1fb5" }
 
 [dev-dependencies]
 rand = { version = "0.8.5", default-features = false }

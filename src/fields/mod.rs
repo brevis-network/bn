@@ -53,6 +53,8 @@ pub trait Sqrt: Sized {
 }
 
 #[cfg(test)]
+pub(crate) mod residue_tests;
+#[cfg(test)]
 mod tests;
 
 #[test]

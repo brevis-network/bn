@@ -1,6 +1,8 @@
 #![no_std]
 
 extern crate alloc;
+#[cfg(test)]
+extern crate std;
 
 pub mod arith;
 mod fields;
@@ -51,6 +53,17 @@ impl Fr {
             .map(Fr::new_mul_factor)
     }
     pub fn from_bytes_be_mod_order(slice: &[u8]) -> Result<Self, FieldError> {
+        // Up to 32 bytes the value is below 2^256 < 6r, so subtracting r at most five times
+        // reduces it, with none of the heap work of `BigUint`.
+        if let Ok(mut k) = arith::U256::from_slice(slice) {
+            let r = Fr::modulus();
+            while k >= r {
+                // k >= r, so this is k - r.
+                k.sub(&r, &r);
+            }
+            return Ok(Fr(fields::Fr::new(k).expect("below r")));
+        }
+
         let mut modulus_bytes = [0u8; 32];
         Fr::modulus().to_big_endian(&mut modulus_bytes).unwrap();
         let modulus = BigUint::from_bytes_be(&modulus_bytes);
@@ -1016,5 +1029,65 @@ mod tests {
                 &hex("0c023aed31b5a9e486366ea9988b05dba469c6206e58361d9c065bbea7d928204a761efc6e4fa08ed227650134b52c7f7dd0463963e8a4bf21f4899fe5da7f984a")
             ).is_err()
         );
+    }
+
+    /// `Fr::from_bytes_be_mod_order` against the reduction it did before through `BigUint`, on
+    /// the multiples of r around which a 32-byte value wraps, on short and long slices, and on
+    /// random ones.
+    #[test]
+    fn fr_from_bytes_be_mod_order() {
+        use super::Fr;
+        use num_bigint::BigUint;
+        use rand::{rngs::StdRng, Rng, SeedableRng};
+
+        let reference = |slice: &[u8]| {
+            let mut modulus = [0u8; 32];
+            Fr::modulus().to_big_endian(&mut modulus).unwrap();
+            let num = BigUint::from_bytes_be(slice) % BigUint::from_bytes_be(&modulus);
+            Fr::from_slice(&num.to_bytes_be()).unwrap()
+        };
+        let check = |slice: &[u8]| {
+            assert_eq!(
+                Fr::from_bytes_be_mod_order(slice).unwrap(),
+                reference(slice),
+                "{:02x?}",
+                slice
+            );
+        };
+
+        let mut r = [0u8; 32];
+        Fr::modulus().to_big_endian(&mut r).unwrap();
+        let r = BigUint::from_bytes_be(&r);
+        let two_256 = BigUint::from(1u8) << 256;
+        let check_value = |v: &BigUint| {
+            if *v < two_256 {
+                let bytes = v.to_bytes_be();
+                let mut padded = [0u8; 32];
+                padded[32 - bytes.len()..].copy_from_slice(&bytes);
+                check(&padded);
+            }
+        };
+        // 2^256 lies between 5r and 6r.
+        for m in 0u8..=6 {
+            let k = &r * m;
+            if m > 0 {
+                check_value(&(&k - 1u8));
+            }
+            check_value(&k);
+            check_value(&(&k + 1u8));
+        }
+        check(&[0xff; 32]);
+        check(&[]);
+        check(&[0x07]);
+        check(&[0xff; 31]);
+        check(&[0xff; 33]);
+        check(&[0xff; 64]);
+
+        let mut rng = StdRng::from_seed([3; 32]);
+        for _ in 0..1000 {
+            let mut bytes = [0u8; 32];
+            rng.fill(&mut bytes);
+            check(&bytes);
+        }
     }
 }

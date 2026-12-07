@@ -172,26 +172,47 @@ impl Fq12 {
 
     /// Whether the final exponentiation of `self`, the output of a Miller loop, is 1.
     ///
-    /// In the zkVM the host is asked for a witness of that first. The witness is the prover's to
-    /// choose: one that fails its check panics, and one that holds settles the question. When
-    /// the host has none, the final exponentiation is computed, as outside the zkVM.
+    /// In the zkVM the host is asked for a witness of that first, and its answer is taken as
+    /// `final_exponentiation_is_one_given` says. Elsewhere the final exponentiation is computed.
     pub fn final_exponentiation_is_one(&self) -> bool {
         #[cfg(target_os = "zkvm")]
         {
-            let request = self.to_bytes();
+            // The host finds the witness; the block only builds the request.
             unconstrained! {
-                write(FD_BN254_FINAL_EXP, &request);
+                write(FD_BN254_FINAL_EXP, &self.to_bytes());
             }
-            let witness = Self::residue_witness_in(&read_vec())
-                .expect("the host's answer about the final exponentiation is malformed");
-            if let Some((c, i)) = witness {
+            self.final_exponentiation_is_one_given(&read_vec())
+        }
+
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            self.computed_final_exponentiation_is_one()
+        }
+    }
+
+    /// What the zkVM concludes from the host's `answer` about `self`. The witness is the
+    /// prover's to choose: one that fails its check panics, and one that holds settles the
+    /// question. When the host has none, the final exponentiation is computed. An answer that is
+    /// neither panics.
+    #[cfg(any(target_os = "zkvm", test))]
+    pub(crate) fn final_exponentiation_is_one_given(&self, answer: &[u8]) -> bool {
+        let witness = Self::residue_witness_in(answer)
+            .expect("the host's answer about the final exponentiation is malformed");
+        match witness {
+            Some((c, i)) => {
                 assert!(
                     self.has_residue_witness(&c, i),
                     "the host's witness of the final exponentiation fails its check"
                 );
-                return true;
+                true
             }
+            None => self.computed_final_exponentiation_is_one(),
         }
+    }
+
+    /// Whether [`Self::final_exponentiation`] of `self` is 1. It raises to a power of `h` that
+    /// gives the same answer as `h`: see `has_residue_witness`.
+    fn computed_final_exponentiation_is_one(&self) -> bool {
         self.final_exponentiation()
             .expect("miller loop cannot produce zero")
             == Fq12::one()
@@ -270,10 +291,14 @@ impl Fq12 {
     ///
     /// for `lambda = 6x + 2 + q - q^2 + q^3` and `w` a 27th root of unity.
     ///
-    /// The final exponentiation raises to `h = (q^12 - 1) / r`. `lambda` is a multiple of `r`, so
-    /// `c^lambda` raised to `h` is `c` raised to a multiple of `q^12 - 1`, which is 1 unless `c`
-    /// is 0; and 27 divides `h`, so `w^h = 1`. Hence `self^h = 1`. The other way, whenever
-    /// `self^h = 1` such a `c` and `i` exist. The tests compute the integers.
+    /// The question is whether `self^h = 1` for `h = (q^12 - 1) / r`. `lambda` is a multiple of
+    /// `r`, so `c^lambda` raised to `h` is `c` raised to a multiple of `q^12 - 1`, which is 1
+    /// unless `c` is 0; and 27 divides `h`, so `w^h = 1`. Hence `self^h = 1`. The other way,
+    /// whenever `self^h = 1` such a `c` and `i` exist. The tests compute the integers.
+    ///
+    /// [`Self::final_exponentiation`] raises to `k * h` with `k = 2x(6x^2 + 3x + 1)`, not to `h`.
+    /// `self^h` is 1 or of order `r`, and `k` is prime to `r`, so `self^(k * h) = 1` exactly when
+    /// `self^h = 1`: both answer the same question.
     #[cfg(any(target_os = "zkvm", test))]
     pub(crate) fn has_residue_witness(&self, c: &Fq12, i: u8) -> bool {
         if c.is_zero() || i > 2 {

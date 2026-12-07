@@ -107,6 +107,8 @@ impl<P: GroupParams> G<P> {
 }
 
 #[derive(Debug, Default)]
+// The zkVM's curve precompiles read a point as `x`, then `y`.
+#[repr(C)]
 pub struct AffineG<P: GroupParams> {
     x: P::Base,
     y: P::Base,
@@ -260,6 +262,111 @@ impl AffineG1 {
                 .expect("Unable to convert G1 to AffineG1")
         }
     }
+
+    /// Doubles this point in place, with none of the checks `double` makes: it must not be the
+    /// point at infinity. (No point of G1 has order 2.)
+    #[inline(always)]
+    fn double_in_place(&mut self) {
+        #[cfg(test)]
+        G1_CURVE_OPS.with(|ops| ops.set((ops.get().0 + 1, ops.get().1)));
+        #[cfg(target_os = "zkvm")]
+        unsafe {
+            syscall_bn254_double(self as *mut Self as *mut [u64; 8])
+        };
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            debug_assert!(*self != Self::zero(), "a doubling of the point at infinity");
+            *self = self.double();
+        }
+    }
+
+    /// Adds `other` to this point in place, with none of the checks `+` makes: neither may be the
+    /// point at infinity, and the two may be neither equal nor opposite.
+    #[inline(always)]
+    fn add_in_place(&mut self, other: &Self) {
+        #[cfg(test)]
+        G1_CURVE_OPS.with(|ops| ops.set((ops.get().0, ops.get().1 + 1)));
+        #[cfg(target_os = "zkvm")]
+        unsafe {
+            syscall_bn254_add(
+                self as *mut Self as *mut [u64; 8],
+                other as *const Self as *const [u64; 8],
+            )
+        };
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            debug_assert!(
+                *self != Self::zero() && *other != Self::zero(),
+                "an addition of the point at infinity"
+            );
+            debug_assert!(
+                *self != *other && *self != -*other,
+                "an addition of equal or opposite points"
+            );
+            *self = *self + *other;
+        }
+    }
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// The doublings and additions that `AffineG1::double_in_place` and `add_in_place` made on
+    /// this thread, for the tests to count a multiplication's curve operations.
+    static G1_CURVE_OPS: core::cell::Cell<(usize, usize)> = const { core::cell::Cell::new((0, 0)) };
+}
+
+/// `k·p` for a point `p` of G1 other than the point at infinity and `0 < k < r`, where `bits` is
+/// the length of `k`. It reads `k` in digits of `W` bits, the most significant first, and keeps
+/// one accumulator that the curve's doubling and addition update in place. `T` is `2^W - 1`, the
+/// length of the table of multiples of `p`.
+///
+/// No step needs the checks that `double` and `+` make. G1 has prime order r, and after the top
+/// digit the accumulator is m·p, with m the digits of k read so far, so 0 < m < r: it is never
+/// the point at infinity, and no point of G1 has order 2. An addition then adds d·p to 2^W·m·p,
+/// where 1 <= d < 2^W, and 2^W·m ± d lies strictly between 0 and r (2^W·m + d is at most k), so
+/// the two points are neither equal nor opposite. Building the table adds p to j·p for
+/// 2 <= j < 2^W - 1, which is neither equal nor opposite to p either.
+#[inline(always)]
+fn g1_mul_windowed<const W: usize, const T: usize>(p: AffineG1, k: &U256, bits: usize) -> AffineG1 {
+    debug_assert_eq!(T, (1 << W) - 1);
+    let digit = |i: usize| {
+        let per_limb = 128 / W;
+        (k.0[i / per_limb] >> (W * (i % per_limb))) as usize & T
+    };
+
+    // `table[j]` is (j + 1)·p for `j < built`, and p beyond. It grows only to the largest digit
+    // read so far.
+    let mut table = [p; T];
+    let mut built = 1;
+    let mut extend = |table: &mut [AffineG1; T], d: usize| {
+        while built < d {
+            let (done, rest) = table.split_at_mut(built);
+            if built == 1 {
+                rest[0].double_in_place();
+            } else {
+                rest[0].add_in_place(&done[built - 1]);
+            }
+            built += 1;
+        }
+    };
+
+    let mut i = (bits - 1) / W;
+    let top = digit(i);
+    extend(&mut table, top);
+    let mut acc = table[top - 1];
+    while i > 0 {
+        i -= 1;
+        for _ in 0..W {
+            acc.double_in_place();
+        }
+        let d = digit(i);
+        if d != 0 {
+            extend(&mut table, d);
+            acc.add_in_place(&table[d - 1]);
+        }
+    }
+
+    acc
 }
 
 impl Add<AffineG1> for AffineG1 {
@@ -305,23 +412,30 @@ impl Sub<AffineG1> for AffineG1 {
 impl Mul<Fr> for AffineG1 {
     type Output = AffineG1;
 
+    /// `self` times `other`, on one accumulator that the curve's doubling and addition update in
+    /// place, with none of their checks: `g1_mul_windowed` has the argument.
     fn mul(self, other: Fr) -> AffineG1 {
-        let mut res: Option<AffineG1> = None;
-        let mut found_one = false;
-
-        for i in U256::from(other).bits() {
-            if found_one {
-                res = res.map(|mut p| p.double());
-            }
-
-            #[allow(clippy::suspicious_arithmetic_impl)]
-            if i {
-                found_one = true;
-                res = res.map(|p| p + self).or(Some(self));
-            }
+        let mut k = U256::from(other);
+        // An `Fr` is below r unless `set_bit` made it otherwise, and the argument needs it below.
+        if k >= Fr::modulus() {
+            k = U256::from(Fr::new_mul_factor(k));
+        }
+        if self == Self::zero() || k.is_zero() {
+            return Self::zero();
         }
 
-        res.unwrap()
+        let bits = if k.0[1] != 0 {
+            256 - k.0[1].leading_zeros() as usize
+        } else {
+            128 - k.0[0].leading_zeros() as usize
+        };
+        // Up to 32 bits, the table of a 4-bit window costs more doublings and additions than the
+        // window saves, so a short scalar is read one bit at a time.
+        if bits <= 32 {
+            g1_mul_windowed::<1, 1>(self, &k, bits)
+        } else {
+            g1_mul_windowed::<4, 15>(self, &k, bits)
+        }
     }
 }
 
@@ -652,6 +766,8 @@ pub type G2 = G<G2Params>;
 
 pub type AffineG2 = AffineG<G2Params>;
 
+#[cfg(test)]
+mod g1_mul_tests;
 #[cfg(test)]
 mod subgroup_tests;
 #[cfg(test)]

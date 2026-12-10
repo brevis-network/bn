@@ -4531,28 +4531,40 @@ pub fn pairing(p: &G1, q: &G2) -> Fq12 {
     }
 }
 
-pub fn pairing_batch(ps: &[G1], qs: &[G2]) -> Fq12 {
+/// The product of the Miller loops of the pairs, leaving out those with the point at infinity
+/// on either side; `None` when no pair is left.
+fn miller_loop_of_pairs(ps: &[G1], qs: &[G2]) -> Option<Fq12> {
     let mut p_affines: Vec<AffineG<G1Params>> = Vec::new();
     let mut q_precomputes: Vec<G2Precomp> = Vec::new();
     for (p, q) in ps.iter().zip(qs.iter()) {
-        let p_affine = p.to_affine();
-        let q_affine = q.to_affine();
-        let exists = match (p_affine, q_affine) {
-            (None, _) | (_, None) => false,
-            (Some(_p_affine), Some(_q_affine)) => true,
-        };
-
-        if exists {
-            p_affines.push(p.to_affine().unwrap());
-            q_precomputes.push(q.to_affine().unwrap().precompute());
+        if let (Some(p_affine), Some(q_affine)) = (p.to_affine(), q.to_affine()) {
+            p_affines.push(p_affine);
+            q_precomputes.push(q_affine.precompute());
         }
     }
     if q_precomputes.is_empty() {
-        return Fq12::one();
+        return None;
     }
-    miller_loop_batch(&q_precomputes, &p_affines)
-        .final_exponentiation()
-        .expect("miller loop cannot produce zero")
+    Some(miller_loop_batch(&q_precomputes, &p_affines))
+}
+
+pub fn pairing_batch(ps: &[G1], qs: &[G2]) -> Fq12 {
+    match miller_loop_of_pairs(ps, qs) {
+        None => Fq12::one(),
+        Some(f) => f
+            .final_exponentiation()
+            .expect("miller loop cannot produce zero"),
+    }
+}
+
+/// Whether the product of the pairings of the pairs is 1: what [`pairing_batch`] returns,
+/// compared with 1, without the value. No pairs, or only pairs with the point at infinity, give
+/// true.
+pub fn pairing_check(ps: &[G1], qs: &[G2]) -> bool {
+    match miller_loop_of_pairs(ps, qs) {
+        None => true,
+        Some(f) => f.final_exponentiation_is_one(),
+    }
 }
 
 #[test]

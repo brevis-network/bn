@@ -769,6 +769,8 @@ pub type AffineG2 = AffineG<G2Params>;
 #[cfg(test)]
 mod g1_mul_tests;
 #[cfg(test)]
+mod miller_loop_tests;
+#[cfg(test)]
 mod subgroup_tests;
 #[cfg(test)]
 mod tests;
@@ -865,6 +867,37 @@ pub struct EllCoeffs {
     pub ell_vv: Fq2,
 }
 
+impl EllCoeffs {
+    /// The coefficients of the affine line `y = lambda * x - c` of a step: `ell_vw` is 1.
+    fn affine(lambda: Fq2, c: Fq2) -> Self {
+        EllCoeffs {
+            ell_0: twist() * c,
+            ell_vw: Fq2::one(),
+            ell_vv: -lambda,
+        }
+    }
+
+    /// `self` at the point `p` of G1: what `mul_by_024` multiplies by. A coefficient of 1 is
+    /// not multiplied.
+    #[inline]
+    fn at(&self, p: &AffineG<G1Params>) -> (Fq2, Fq2, Fq2) {
+        let ell_vw = if self.ell_vw == Fq2::one() {
+            Fq2::new(p.y, Fq::zero())
+        } else {
+            self.ell_vw.scale(p.y)
+        };
+
+        (self.ell_0, ell_vw, self.ell_vv.scale(p.x))
+    }
+}
+
+/// `f` times the line of `c` at `p`.
+#[inline]
+fn mul_by_line(f: Fq12, c: &EllCoeffs, p: &AffineG<G1Params>) -> Fq12 {
+    let (ell_0, ell_vw, ell_vv) = c.at(p);
+    f.mul_by_024(ell_0, ell_vw, ell_vv)
+}
+
 #[derive(PartialEq, Eq, Debug)]
 pub struct G2Precomp {
     pub q: AffineG<G2Params>,
@@ -880,23 +913,21 @@ impl G2Precomp {
         for i in ATE_LOOP_COUNT_NAF.iter() {
             let c = &self.coeffs[idx];
             idx += 1;
-            f = f
-                .squared()
-                .mul_by_024(c.ell_0, c.ell_vw.scale(g1.y), c.ell_vv.scale(g1.x));
+            f = mul_by_line(f.squared(), c, g1);
 
             if *i != 0 {
                 let c = &self.coeffs[idx];
                 idx += 1;
-                f = f.mul_by_024(c.ell_0, c.ell_vw.scale(g1.y), c.ell_vv.scale(g1.x));
+                f = mul_by_line(f, c, g1);
             }
         }
 
         let c = &self.coeffs[idx];
         idx += 1;
-        f = f.mul_by_024(c.ell_0, c.ell_vw.scale(g1.y), c.ell_vv.scale(g1.x));
+        f = mul_by_line(f, c, g1);
 
         let c = &self.coeffs[idx];
-        f = f.mul_by_024(c.ell_0, c.ell_vw.scale(g1.y), c.ell_vv.scale(g1.x));
+        f = mul_by_line(f, c, g1);
 
         f
     }
@@ -911,13 +942,13 @@ pub fn miller_loop_batch(g2_precomputes: &Vec<G2Precomp>, g1_vec: &Vec<AffineG<G
         f = f.squared();
         for (g2_precompute, g1) in g2_precomputes.iter().zip(g1_vec.iter()) {
             let c = &g2_precompute.coeffs[idx];
-            f = f.mul_by_024(c.ell_0, c.ell_vw.scale(g1.y), c.ell_vv.scale(g1.x));
+            f = mul_by_line(f, c, g1);
         }
         idx += 1;
         if *i != 0 {
             for (g2_precompute, g1) in g2_precomputes.iter().zip(g1_vec.iter()) {
                 let c = &g2_precompute.coeffs[idx];
-                f = f.mul_by_024(c.ell_0, c.ell_vw.scale(g1.y), c.ell_vv.scale(g1.x));
+                f = mul_by_line(f, c, g1);
             }
             idx += 1;
         }
@@ -925,12 +956,12 @@ pub fn miller_loop_batch(g2_precomputes: &Vec<G2Precomp>, g1_vec: &Vec<AffineG<G
 
     for (g2_precompute, g1) in g2_precomputes.iter().zip(g1_vec.iter()) {
         let c = &g2_precompute.coeffs[idx];
-        f = f.mul_by_024(c.ell_0, c.ell_vw.scale(g1.y), c.ell_vv.scale(g1.x));
+        f = mul_by_line(f, c, g1);
     }
     idx += 1;
     for (g2_precompute, g1) in g2_precomputes.iter().zip(g1_vec.iter()) {
         let c = &g2_precompute.coeffs[idx];
-        f = f.mul_by_024(c.ell_0, c.ell_vw.scale(g1.y), c.ell_vv.scale(g1.x));
+        f = mul_by_line(f, c, g1);
     }
     f
 }
@@ -951,7 +982,7 @@ fn test_miller_loop() {
         .unwrap();
 
     let g1_pre = g1.to_affine().unwrap();
-    let g2_pre = g2.to_affine().unwrap().precompute();
+    let g2_pre = g2.to_affine().unwrap().precompute_projective();
 
     let gt = g2_pre.miller_loop(&g1_pre);
 
@@ -1070,7 +1101,109 @@ impl AffineG<G2Params> {
         }
     }
 
+    /// The line coefficients of the Miller loop of this point.
+    ///
+    /// They are computed in affine coordinates, where a step divides once in `Fq2`. In the zkVM
+    /// the host gives every step's slope in one answer and one multiplication checks each, so a
+    /// step costs about half the field operations of a projective one. An affine line is the
+    /// projective line of the same step times an element of `Fq2`, which the final
+    /// exponentiation takes to 1: the pairing is the same, the output of the Miller loop is not.
+    /// A step whose denominator is zero, which no point of the group meets, has no slope: the
+    /// point is then precomputed in projective coordinates.
     pub fn precompute(&self) -> G2Precomp {
+        let q1 = self.mul_by_q();
+        let q2 = -(q1.mul_by_q());
+
+        #[cfg(target_os = "zkvm")]
+        let affine = {
+            let answer = Slopes::request(self, &q1, &q2);
+            Slopes::from_host(bytemuck::cast_slice(&answer)).and_then(|mut slopes| {
+                let coeffs = self.precompute_affine(&q1, &q2, &mut slopes);
+                slopes.finish();
+                coeffs
+            })
+        };
+        #[cfg(not(target_os = "zkvm"))]
+        let affine = self.precompute_affine(&q1, &q2, &mut Slopes::computed());
+
+        affine.unwrap_or_else(|| self.precompute_projective())
+    }
+
+    /// The coefficients in affine coordinates, `ell_vw` being 1 in each, with `q1` and `q2`
+    /// the two points of the last two steps; `None` if a step divides by zero.
+    fn precompute_affine(
+        &self,
+        q1: &AffineG<G2Params>,
+        q2: &AffineG<G2Params>,
+        slopes: &mut Slopes,
+    ) -> Option<G2Precomp> {
+        let mut r = *self;
+
+        let mut coeffs = Vec::with_capacity(AFFINE_STEPS);
+
+        let q_neg = self.neg();
+        for i in ATE_LOOP_COUNT_NAF.iter() {
+            coeffs.push(r.doubling_step_affine(slopes)?);
+
+            if *i == 1 {
+                coeffs.push(r.addition_step_affine(self, slopes)?);
+            }
+            if *i == 3 {
+                coeffs.push(r.addition_step_affine(&q_neg, slopes)?);
+            }
+        }
+
+        coeffs.push(r.addition_step_affine(q1, slopes)?);
+        // The last line needs no point after it.
+        let (lambda, c) = r.line_affine(q2, slopes)?;
+        coeffs.push(EllCoeffs::affine(lambda, c));
+
+        Some(G2Precomp { q: *self, coeffs })
+    }
+
+    /// The doubling step in affine coordinates: the tangent at `self`, then `self` doubled.
+    fn doubling_step_affine(&mut self, slopes: &mut Slopes) -> Option<EllCoeffs> {
+        let x_sq = self.x.squared();
+        let lambda = slopes.slope(x_sq + x_sq + x_sq, self.y + self.y)?;
+        let x3 = lambda.squared() - self.x - self.x;
+        // The tangent is `y = lambda * x - c` with `c = lambda * x_T - y_T`.
+        let c = lambda * self.x - self.y;
+        let y3 = c - lambda * x3;
+
+        self.x = x3;
+        self.y = y3;
+
+        Some(EllCoeffs::affine(lambda, c))
+    }
+
+    /// The addition step in affine coordinates: the line through `self` and `base`, then their
+    /// sum in `self`.
+    fn addition_step_affine(
+        &mut self,
+        base: &AffineG<G2Params>,
+        slopes: &mut Slopes,
+    ) -> Option<EllCoeffs> {
+        let (lambda, c) = self.line_affine(base, slopes)?;
+        let x3 = lambda.squared() - self.x - base.x;
+        let y3 = c - lambda * x3;
+
+        self.x = x3;
+        self.y = y3;
+
+        Some(EllCoeffs::affine(lambda, c))
+    }
+
+    /// The line `y = lambda * x - c` through `self` and `base`, whose `x` differ: `lambda` and
+    /// `c`.
+    fn line_affine(&self, base: &AffineG<G2Params>, slopes: &mut Slopes) -> Option<(Fq2, Fq2)> {
+        let lambda = slopes.slope(self.y - base.y, self.x - base.x)?;
+        let c = lambda * base.x - base.y;
+
+        Some((lambda, c))
+    }
+
+    /// The coefficients in projective coordinates.
+    fn precompute_projective(&self) -> G2Precomp {
         let mut r = self.to_jacobian();
 
         let mut coeffs = Vec::with_capacity(102);
@@ -1093,6 +1226,110 @@ impl AffineG<G2Params> {
         coeffs.push(r.mixed_addition_step_for_flipped_miller_loop(&q2));
 
         G2Precomp { q: *self, coeffs }
+    }
+}
+
+/// The steps of the affine precomputation: 64 doublings, 21 additions for the digits of
+/// `ATE_LOOP_COUNT_NAF` that are not zero, and the two of the end.
+const AFFINE_STEPS: usize = 87;
+
+/// Where the slopes of the affine steps come from. Outside the zkVM each is computed with an
+/// inverse. In the zkVM the host gives all of them in one answer, which is not trusted: each is
+/// checked against its step with one multiplication, and one that fails panics.
+pub(crate) struct Slopes<'a> {
+    #[cfg_attr(not(target_os = "zkvm"), allow(dead_code))]
+    given: Option<&'a [u64]>,
+    #[cfg_attr(not(target_os = "zkvm"), allow(dead_code))]
+    next: usize,
+}
+
+impl<'a> Slopes<'a> {
+    /// The slope `num / den`, or `None` if `den` is zero.
+    fn slope(&mut self, num: Fq2, den: Fq2) -> Option<Fq2> {
+        if den.is_zero() {
+            return None;
+        }
+        match self.given {
+            None => Some(num * den.inverse()?),
+            Some(given) => {
+                let words = given
+                    .get(8 * self.next..8 * (self.next + 1))
+                    .expect("the host gave fewer slopes than the steps take");
+                self.next += 1;
+                let lambda = Fq2::from_le_words(words)
+                    .expect("the host gave a slope with a coefficient out of range");
+                assert!(lambda * den == num, "the host gave a wrong slope");
+                Some(lambda)
+            }
+        }
+    }
+
+    #[cfg(any(not(target_os = "zkvm"), test))]
+    fn computed() -> Self {
+        Slopes {
+            given: None,
+            next: 0,
+        }
+    }
+
+    /// The host's slopes for the steps of `q`, `q1` and `q2`, in the words of its answer: the
+    /// coefficients of each in `Fq2`, real part first, each in four little-endian words. An empty
+    /// answer says that a step divides by zero.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn from_host(answer: &'a [u64]) -> Option<Self> {
+        if answer.is_empty() {
+            return None;
+        }
+        assert_eq!(
+            answer.len(),
+            8 * AFFINE_STEPS,
+            "the host gave a number of slopes other than the steps take"
+        );
+        Some(Slopes {
+            given: Some(answer),
+            next: 0,
+        })
+    }
+
+    /// Asks the host for the slopes of `q`'s steps; `q1` and `q2` are the points of the last
+    /// two. The answer lands 8-byte aligned, so its words are read in place.
+    #[cfg(target_os = "zkvm")]
+    fn request(q: &AffineG<G2Params>, q1: &AffineG<G2Params>, q2: &AffineG<G2Params>) -> Vec<u8> {
+        use pico_patch_libs::io::{read_vec, write, FD_BN254_G2_SLOPES};
+
+        pico_patch_libs::unconstrained! {
+            write(FD_BN254_G2_SLOPES, &Self::request_bytes(q, q1, q2));
+        }
+        read_vec()
+    }
+
+    /// The request for the slopes of `q`'s steps: the coordinates of `q`, `q1` and `q2`, `x`
+    /// then `y`, each as `Fq2::to_be_bytes` gives it.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn request_bytes(
+        q: &AffineG<G2Params>,
+        q1: &AffineG<G2Params>,
+        q2: &AffineG<G2Params>,
+    ) -> Vec<u8> {
+        let mut request = Vec::with_capacity(12 * 32);
+        for p in [q, q1, q2] {
+            for c in [p.x, p.y] {
+                request.extend_from_slice(&c.to_be_bytes());
+            }
+        }
+        request
+    }
+
+    /// Every slope the host gave has been taken.
+    #[cfg(any(target_os = "zkvm", test))]
+    fn finish(&self) {
+        if let Some(given) = self.given {
+            assert_eq!(
+                8 * self.next,
+                given.len(),
+                "the host gave more slopes than the steps take"
+            );
+        }
     }
 }
 
@@ -1177,7 +1414,7 @@ fn test_prepared_g2() {
         )
         .unwrap();
 
-    let g2_p = g2.to_affine().unwrap().precompute();
+    let g2_p = g2.to_affine().unwrap().precompute_projective();
 
     let expected_g2_p = G2Precomp {
         q: AffineG {

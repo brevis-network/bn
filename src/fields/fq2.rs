@@ -443,6 +443,34 @@ impl Fq2 {
         }
     }
 
+    /// The element from eight little-endian words: those of `c0`, then those of `c1`, low word
+    /// first. `None` if a coefficient is not below the modulus.
+    pub(crate) fn from_le_words(words: &[u64]) -> Option<Self> {
+        let coefficient = |w: &[u64]| {
+            Fq::new(U256([
+                w[0] as u128 | (w[1] as u128) << 64,
+                w[2] as u128 | (w[3] as u128) << 64,
+            ]))
+        };
+        Some(Fq2::new(
+            coefficient(&words[0..4])?,
+            coefficient(&words[4..8])?,
+        ))
+    }
+
+    /// `c0 || c1`, each big-endian in 32 bytes.
+    #[cfg(any(target_os = "zkvm", test))]
+    pub(crate) fn to_be_bytes(self) -> [u8; 64] {
+        let mut bytes = [0u8; 64];
+        U256::from(self.c0)
+            .to_big_endian(&mut bytes[..32])
+            .expect("a coefficient is 32 bytes long");
+        U256::from(self.c1)
+            .to_big_endian(&mut bytes[32..])
+            .expect("a coefficient is 32 bytes long");
+        bytes
+    }
+
     /// The request both `Fq2` hooks start with: `c0`, `c1`, then the modulus.
     #[cfg(any(target_os = "zkvm", test))]
     fn inverse_hook_request(&self) -> Vec<u8> {

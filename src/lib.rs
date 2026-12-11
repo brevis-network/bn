@@ -855,6 +855,7 @@ pub fn pairing_check(pairs: &[(G1, G2)]) -> bool {
     groups::pairing_check(&ps, &qs)
 }
 
+/// The raw product of Miller loops, using projective line coefficients.
 pub fn miller_loop_batch(pairs: &[(G2, G1)]) -> Result<Gt, CurveError> {
     let mut ps: Vec<groups::G2Precomp> = Vec::new();
     let mut qs: Vec<groups::AffineG<groups::G1Params>> = Vec::new();
@@ -862,7 +863,7 @@ pub fn miller_loop_batch(pairs: &[(G2, G1)]) -> Result<Gt, CurveError> {
         ps.push(
             p.0.to_affine()
                 .ok_or(CurveError::ToAffineConversion)?
-                .precompute(),
+                .precompute_projective(),
         );
         qs.push(q.0.to_affine().ok_or(CurveError::ToAffineConversion)?);
     }

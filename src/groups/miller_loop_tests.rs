@@ -2,8 +2,8 @@
 //! coordinates, which it replaced, and the pairing vectors of EIP-197.
 
 use super::{
-    miller_loop_batch, pairing_batch, AffineG, EllCoeffs, G1Params, G2Params, G2Precomp,
-    GroupElement, Slopes, AFFINE_STEPS, G1, G2,
+    miller_loop_batch, miller_loop_of_pairs, pairing_batch, AffineG, EllCoeffs, G1Params, G2Params,
+    G2Precomp, GroupElement, Slopes, AFFINE_STEPS, G1, G2,
 };
 use crate::fields::{FieldElement, Fq12, Fq2};
 use alloc::vec::Vec;
@@ -61,8 +61,47 @@ fn the_hosts_slopes_give_the_computed_coefficients() {
 }
 
 #[test]
-fn an_empty_answer_gives_no_slopes() {
-    assert!(Slopes::from_host(&[]).is_none());
+fn an_empty_answer_uses_projective_coefficients() {
+    let q = G2::one().to_affine().unwrap();
+    let q1 = q.mul_by_q();
+    let q2 = -q1.mul_by_q();
+    let projective = q.precompute_projective();
+    assert_eq!(q.precompute_from_host(&q1, &q2, &[]), projective);
+    let answer = answer_of(&slopes_of(&q));
+    assert_eq!(q.precompute_from_host(&q1, &q2, &answer), q.precompute());
+}
+
+#[test]
+fn the_public_miller_loop_uses_projective_coefficients() {
+    let p = G1::one();
+    let q = G2::one();
+    let p_affine = p.to_affine().unwrap();
+    let q_affine = q.to_affine().unwrap();
+    let projective = q_affine.precompute_projective().miller_loop(&p_affine);
+
+    let raw = crate::miller_loop_batch(&[(crate::G2(q), crate::G1(p))]).unwrap();
+    assert_eq!(raw.0, projective);
+}
+
+#[test]
+fn pairing_an_unchecked_point_outside_the_curve_uses_projective_coefficients() {
+    let p = G1::one();
+    let q = AffineG::<G2Params>::new_unchecked(Fq2::one(), Fq2::one());
+    assert!(matches!(
+        AffineG::<G2Params>::new(q.x, q.y),
+        Err(super::Error::NotOnCurve)
+    ));
+    let projective = q
+        .precompute_projective()
+        .miller_loop(&p.to_affine().unwrap());
+    let q = q.to_jacobian();
+    assert_eq!(miller_loop_of_pairs(&[p], &[q]), Some(projective));
+
+    let expected = projective.final_exponentiation().unwrap();
+    let (p, q) = (crate::G1(p), crate::G2(q));
+    assert_eq!(crate::pairing(p, q).0, expected);
+    assert_eq!(crate::pairing_batch(&[(p, q)]).0, expected);
+    assert_eq!(crate::pairing_check(&[(p, q)]), expected == Fq12::one());
 }
 
 #[test]

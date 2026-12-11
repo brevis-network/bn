@@ -3,7 +3,8 @@
 
 use super::fq12::root_of_unity_27;
 use super::{FieldElement, Fq12, Fq6};
-use crate::{miller_loop_batch, pairing_batch, pairing_check, Fr, Group, Gt, G1, G2};
+use crate::groups::miller_loop_of_pairs;
+use crate::{pairing_batch, pairing_check, Fr, Group, Gt, G1, G2};
 use alloc::vec::Vec;
 use num_bigint::BigUint;
 use rand::{rngs::StdRng, SeedableRng};
@@ -196,6 +197,11 @@ fn an_element_whose_final_exponentiation_is_not_one_has_none() {
     assert!(!Fq12::zero().has_residue_witness(&Fq12::zero(), 0));
 }
 
+fn pairing_miller_loop(pairs: &[(G1, G2)]) -> Fq12 {
+    let (ps, qs): (Vec<_>, Vec<_>) = pairs.iter().map(|&(p, q)| (p.0, q.0)).unzip();
+    miller_loop_of_pairs(&ps, &qs).expect("at least one pair of nonzero points")
+}
+
 /// On what the Miller loop gives: a product of pairings that is 1, and one that is not.
 #[test]
 fn the_miller_loop_of_pairings_that_cancel_has_a_witness() {
@@ -203,20 +209,20 @@ fn the_miller_loop_of_pairings_that_cancel_has_a_witness() {
     let seven = Fr::from_str("7").unwrap();
     // e(5P, 7Q) * e(-7P, 5Q) = 1
     let cancel = [
-        (G2::one() * seven, G1::one() * five),
-        (G2::one() * five, -(G1::one() * seven)),
+        (G1::one() * five, G2::one() * seven),
+        (-(G1::one() * seven), G2::one() * five),
     ];
-    let f = miller_loop_batch(&cancel).unwrap().0;
+    let f = pairing_miller_loop(&cancel);
     assert!(final_exponentiation_is_one(&f));
     let (c, i) = witness(&f);
     assert!(f.has_residue_witness(&c, i));
 
     // e(5P, 7Q) * e(7P, 5Q) = e(P, Q)^70
     let double = [
-        (G2::one() * seven, G1::one() * five),
-        (G2::one() * five, G1::one() * seven),
+        (G1::one() * five, G2::one() * seven),
+        (G1::one() * seven, G2::one() * five),
     ];
-    let f = miller_loop_batch(&double).unwrap().0;
+    let f = pairing_miller_loop(&double);
     assert!(!final_exponentiation_is_one(&f));
     for i in 0..3 {
         assert!(!f.has_residue_witness(&c, i));
@@ -478,15 +484,15 @@ fn the_check_compares_every_coefficient() {
 fn the_patch_testing_guests_products_take_every_i() {
     let (p, q) = (G1::one(), G2::one());
     let fr = |n: u64| Fr::from_str(&alloc::format!("{}", n)).unwrap();
-    let i_of = |pairs: &[(G2, G1)]| witness(&miller_loop_batch(pairs).unwrap().0).1;
+    let i_of = |pairs: &[(G1, G2)]| witness(&pairing_miller_loop(pairs)).1;
     for (a, b, i) in [(2, 3, 0), (2, 5, 1), (2, 2, 2)] {
-        assert_eq!(i_of(&[(q * fr(b), p * fr(a)), (q, -(p * fr(a * b)))]), i);
+        assert_eq!(i_of(&[(p * fr(a), q * fr(b)), (-(p * fr(a * b)), q)]), i);
     }
     assert_eq!(
-        i_of(&[(q * fr(7), p * fr(5)), (q * fr(5), -(p * fr(7)))]),
+        i_of(&[(p * fr(5), q * fr(7)), (-(p * fr(7)), q * fr(5))]),
         2
     );
-    assert_eq!(i_of(&[(q, p), (q, -p)]), 2);
+    assert_eq!(i_of(&[(p, q), (-p, q)]), 2);
 }
 
 fn answer_with(c: &Fq12, i: u8) -> Vec<u8> {
@@ -556,8 +562,7 @@ fn random_products_agree_with_the_batch() {
             assert_eq!(pairing_batch(&pairs) == Gt::one(), holds);
             assert_eq!(pairing_check(&pairs), holds);
 
-            let swapped: Vec<(G2, G1)> = pairs.iter().map(|&(p, q)| (q, p)).collect();
-            let f = miller_loop_batch(&swapped).unwrap().0;
+            let f = pairing_miller_loop(&pairs);
             let answer = if holds {
                 let (c, i) = witness(&f);
                 answer_with(&c, i)

@@ -132,9 +132,8 @@ impl Display for Error {
 }
 impl<P: GroupParams> AffineG<P> {
     pub fn new(x: P::Base, y: P::Base) -> Result<Self, Error> {
-        let lhs = y.squared();
-        let rhs = (x.squared() * x) + P::coeff_b();
-        if lhs == rhs {
+        let point = Self { x, y };
+        if point.is_on_curve() {
             let p: G<P> = G {
                 x,
                 y,
@@ -145,10 +144,14 @@ impl<P: GroupParams> AffineG<P> {
                 return Err(Error::NotInSubgroup);
             }
 
-            Ok(AffineG { x, y })
+            Ok(point)
         } else {
             Err(Error::NotOnCurve)
         }
+    }
+
+    fn is_on_curve(&self) -> bool {
+        self.y.squared() == self.x.squared() * self.x + P::coeff_b()
     }
 
     pub fn new_unchecked(x: P::Base, y: P::Base) -> Self {
@@ -1101,32 +1104,45 @@ impl AffineG<G2Params> {
         }
     }
 
-    /// The line coefficients of the Miller loop of this point.
+    /// The line coefficients used by pairings that apply or check the final exponentiation.
     ///
     /// They are computed in affine coordinates, where a step divides once in `Fq2`. In the zkVM
     /// the host gives every step's slope in one answer and one multiplication checks each, so a
     /// step costs about half the field operations of a projective one. An affine line is the
     /// projective line of the same step times an element of `Fq2`, which the final
-    /// exponentiation takes to 1: the pairing is the same, the output of the Miller loop is not.
+    /// exponentiation takes to 1. Unchecked points outside the curve retain the projective path,
+    /// since the affine and projective formulas rely on the curve equation for their equivalence.
     /// A step whose denominator is zero, which no point of the group meets, has no slope: the
     /// point is then precomputed in projective coordinates.
-    pub fn precompute(&self) -> G2Precomp {
+    fn precompute(&self) -> G2Precomp {
+        if !self.is_on_curve() {
+            return self.precompute_projective();
+        }
+
         let q1 = self.mul_by_q();
         let q2 = -(q1.mul_by_q());
 
         #[cfg(target_os = "zkvm")]
-        let affine = {
+        {
             let answer = Slopes::request(self, &q1, &q2);
-            Slopes::from_host(bytemuck::cast_slice(&answer)).and_then(|mut slopes| {
-                let coeffs = self.precompute_affine(&q1, &q2, &mut slopes);
+            self.precompute_from_host(&q1, &q2, bytemuck::cast_slice(&answer))
+        }
+        #[cfg(not(target_os = "zkvm"))]
+        {
+            self.precompute_affine(&q1, &q2, &mut Slopes::computed())
+                .unwrap_or_else(|| self.precompute_projective())
+        }
+    }
+
+    #[cfg(any(target_os = "zkvm", test))]
+    fn precompute_from_host(&self, q1: &Self, q2: &Self, answer: &[u64]) -> G2Precomp {
+        Slopes::from_host(answer)
+            .and_then(|mut slopes| {
+                let coeffs = self.precompute_affine(q1, q2, &mut slopes);
                 slopes.finish();
                 coeffs
             })
-        };
-        #[cfg(not(target_os = "zkvm"))]
-        let affine = self.precompute_affine(&q1, &q2, &mut Slopes::computed());
-
-        affine.unwrap_or_else(|| self.precompute_projective())
+            .unwrap_or_else(|| self.precompute_projective())
     }
 
     /// The coefficients in affine coordinates, `ell_vw` being 1 in each, with `q1` and `q2`
@@ -1203,7 +1219,7 @@ impl AffineG<G2Params> {
     }
 
     /// The coefficients in projective coordinates.
-    fn precompute_projective(&self) -> G2Precomp {
+    pub(crate) fn precompute_projective(&self) -> G2Precomp {
         let mut r = self.to_jacobian();
 
         let mut coeffs = Vec::with_capacity(102);
@@ -4770,7 +4786,7 @@ pub fn pairing(p: &G1, q: &G2) -> Fq12 {
 
 /// The product of the Miller loops of the pairs, leaving out those with the point at infinity
 /// on either side; `None` when no pair is left.
-fn miller_loop_of_pairs(ps: &[G1], qs: &[G2]) -> Option<Fq12> {
+pub(crate) fn miller_loop_of_pairs(ps: &[G1], qs: &[G2]) -> Option<Fq12> {
     let mut p_affines: Vec<AffineG<G1Params>> = Vec::new();
     let mut q_precomputes: Vec<G2Precomp> = Vec::new();
     for (p, q) in ps.iter().zip(qs.iter()) {
